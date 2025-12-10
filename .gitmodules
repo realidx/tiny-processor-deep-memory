@@ -1,0 +1,6 @@
+[submodule "external/external/TinyRecursiveModels"]
+	path = external/external/TinyRecursiveModels
+	url = https://github.com/SamsungSAILMontreal/TinyRecursiveModels
+[submodule "external/external/titans-pytorch"]
+	path = external/external/titans-pytorch
+	url = https://github.com/lucidrains/titans-pytorch
