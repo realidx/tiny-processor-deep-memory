@@ -6,19 +6,14 @@ class TinyProcessor(nn.Module):
     """
     Placeholder for the TRM-style tiny processor core.
 
-    Later, this will either:
-    - wrap the TinyRecursiveModels implementation, or
-    - re-implement the essential TRM logic (latent recursion, deep recursion).
-
-    For now, it just takes an input x and a small latent z_local and returns
-    updated (y, z_local).
+    Takes an input x and a small latent z_local, returns updated (y, z_local).
     """
-    def __init__(self, input_dim: int, latent_dim: int, output_dim: int):
+    def __init__(self, context_dim: int, latent_dim: int, output_dim: int):
         super().__init__()
         self.latent_dim = latent_dim
-        # toy tiny MLP, just to have a working forward pass
+
         self.net = nn.Sequential(
-            nn.Linear(input_dim + latent_dim, 128),
+            nn.Linear(context_dim + latent_dim, 128),
             nn.ReLU(),
             nn.Linear(128, 128),
             nn.ReLU(),

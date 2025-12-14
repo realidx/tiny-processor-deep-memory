@@ -2,3 +2,4 @@ torch
 einops
 numpy
 tqdm
+titans-pytorch
