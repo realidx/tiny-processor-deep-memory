@@ -1,8 +1,11 @@
 import torch
 from torch import nn
-from typing import Optional
+from typing import Optional, Tuple
 
-from titans_pytorch import NeuralMemory
+try:
+    from titans_pytorch import NeuralMemory
+except ImportError:  # pragma: no cover - optional dependency
+    NeuralMemory = None
 
 
 class DeepMemory(nn.Module):
@@ -26,6 +29,7 @@ class DeepMemory(nn.Module):
         memory_dim: int,
         chunk_size: int = 64,
         backend: str = "linear",        # 'linear' or 'titans'
+        detach_target: bool = True,
     ):
         super().__init__()
 
@@ -35,12 +39,11 @@ class DeepMemory(nn.Module):
         self.chunk_size = chunk_size
         self.backend = backend
         self.memory_state = None
+        self.detach_target = detach_target
 
         # Project from latent space -> memory space
-        if query_dim != memory_dim:
-            self.query_proj = nn.Linear(query_dim, memory_dim)
-        else:
-            self.query_proj = nn.Identity()
+        self.query_proj = nn.Linear(query_dim, memory_dim) if query_dim != memory_dim else nn.Identity()
+        self.value_proj = nn.Linear(query_dim, memory_dim) if query_dim != memory_dim else nn.Identity()
 
         # linear backend: small MLP
         self.linear_head = nn.Sequential(
@@ -52,6 +55,8 @@ class DeepMemory(nn.Module):
 
         # titans backend: use NeuralMemory as a deep map (stateless for now)
         if self.backend == "titans":
+            if NeuralMemory is None:
+                raise ImportError("titans_pytorch not installed; install titans-pytorch to use Titans backend.")
             self.neural_mem = NeuralMemory(
                 dim=memory_dim,
                 chunk_size=chunk_size,
@@ -66,7 +71,32 @@ class DeepMemory(nn.Module):
         q = self.query_proj(query)    # [B, memory_dim]
         return q.unsqueeze(1)         # [B, 1, memory_dim]
 
-    def _compute_mem_output(self, query: torch.Tensor) -> torch.Tensor:
+    def _titans_forward(self, query: torch.Tensor, update_state: bool) -> torch.Tensor:
+        """
+        Call Titans NeuralMemory. The library returns (out, state) tuple; be robust if that changes.
+        """
+        seq = self._to_mem_tokens(query)  # [B, 1, dim]
+        try:
+            out = self.neural_mem(seq, state=self.memory_state)
+        except TypeError:
+            out = self.neural_mem(seq)
+        except Exception:
+            # Fallback: if the signature differs, re-raise for visibility.
+            raise
+
+        if isinstance(out, tuple):
+            retrieved = out[0]
+            next_state = out[1] if len(out) > 1 else None
+        else:
+            retrieved = out
+            next_state = None
+
+        if update_state:
+            self.memory_state = next_state
+
+        return retrieved.squeeze(1)
+
+    def _compute_mem_output(self, query: torch.Tensor, update_state: bool) -> torch.Tensor:
         """
         Shared: compute memory output given query, ignoring loss.
         """
@@ -75,20 +105,15 @@ class DeepMemory(nn.Module):
             return self.linear_head(q)     # [B, memory_dim]
 
         # Titans backend
-        seq = self._to_mem_tokens(query) # [B, 1, dim]
-    
-        if self.backend == "titans":
-            # You need to modify the library call or check docs to pass state
-            # Assuming typical RNN style: output, next_state = layer(input, prev_state)
-            retrieved, next_state = self.neural_mem(seq, state=self.memory_state)
-            self.memory_state = next_state
-            return retrieved.squeeze(1)
+        return self._titans_forward(query, update_state=update_state)
 
     def read(
         self,
         query: torch.Tensor,
         target: Optional[torch.Tensor] = None,
         return_loss: bool = False,
+        update_state: bool = True,
+        detach_target: Optional[bool] = None,
     ):
         """
         query:  [batch, query_dim]
@@ -100,36 +125,45 @@ class DeepMemory(nn.Module):
           else:
             mem_read
         """
-        mem_read = self._compute_mem_output(query)
+        mem_read = self._compute_mem_output(query, update_state=update_state)
 
         if not return_loss or target is None:
             return mem_read
 
-        # MIRAS-style attentional bias: L2 regression mem_read -> target
-        # mem_loss = mean over batch of squared norm
-        diff = mem_read - target
-        mem_loss = (diff ** 2).mean()
+        return self._compute_loss(mem_read, target, detach_target)
 
+    def _compute_loss(self, mem_read: torch.Tensor, target: torch.Tensor, detach_target: Optional[bool]) -> Tuple[torch.Tensor, torch.Tensor]:
+        use_detach = self.detach_target if detach_target is None else detach_target
+
+        if target.shape[-1] == self.memory_dim:
+            tgt = target
+        else:
+            tgt = self.value_proj(target)
+        if use_detach:
+            tgt = tgt.detach()
+
+        # MIRAS-style attentional bias: L2 regression mem_read -> target
+        diff = mem_read - tgt
+        mem_loss = (diff ** 2).mean()
         return mem_read, mem_loss
 
-    def update(self, query: torch.Tensor, target: torch.Tensor, learning_rate: float = 0.01):       
+    def loss(self, mem_read: torch.Tensor, target: torch.Tensor, detach_target: Optional[bool] = None) -> torch.Tensor:
         """
-        Placeholder for more complex write policies (e.g., use (query,y,z)
-        instead of just z as key/value). For now, we rely on read()'s loss.
+        Compute MIRAS-style loss given a precomputed memory read and a target.
         """
-        if self.backend == "linear":
-            # 1. Recompute output to get the graph for this specific step
-            # (We need gradients relative to *this* step's weights)
-            pred = self._compute_mem_output(query)
-            
-            # 2. Calculate local loss
-            loss = ((pred - target) ** 2).mean()
-            
-            # 3. Calculate gradients for the linear_head weights
-            grads = torch.autograd.grad(loss, self.linear_head.parameters(), create_graph=True)
-            
-            # 4. Update weights manually (SGD step)
-            # Note: This is computationally expensive; Titans uses 'momentum' to do this efficiently
-            with torch.no_grad():
-                for param, grad in zip(self.linear_head.parameters(), grads):
-                    param.sub_(learning_rate * grad)
+        _, mem_loss = self._compute_loss(mem_read, target, detach_target)
+        return mem_loss
+
+    def update(
+        self,
+        query: torch.Tensor,
+        target: torch.Tensor,
+        detach_target: Optional[bool] = None,
+        update_state: bool = False,
+    ):
+        """
+        Convenience wrapper that mirrors the legacy API: compute mem_read + loss.
+        Optimizers should handle the actual parameter update.
+        """
+        mem_read = self._compute_mem_output(query, update_state=update_state)
+        return self._compute_loss(mem_read, target, detach_target)
